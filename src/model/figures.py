@@ -37,8 +37,11 @@ OUT, ROOTS = "", []
 
 def find(run):
     for r in ROOTS:
-        if os.path.exists(os.path.join(r, run, "metrics.json")):
-            return os.path.join(r, run)
+        d = os.path.join(r, run)
+        # four-class runs without saved probabilities predate the window-builder fix: not for the report
+        if os.path.exists(os.path.join(d, "metrics.json")) and (
+                not run.startswith("cira_tool_") or glob.glob(os.path.join(d, "preds_fold*.npz"))):
+            return d
     return None
 
 
@@ -91,7 +94,7 @@ def confusion(run, name, title):
         s.set_visible(False)
     ax.set_xlabel("Predicted class")
     ax.set_ylabel("True class")
-    ax.set_title(title + (f" ({len(folds)} test folds pooled)" if len(folds) > 1 else ""))
+    ax.set_title(title + (f" ({len(folds)} {'support sets' if 'fewshot' in run else 'test folds'} pooled)" if len(folds) > 1 else ""))
     cb = fig.colorbar(im, ax=ax, fraction=0.045, pad=0.03)
     cb.set_label("Share of true class (%)")
     cb.outline.set_visible(False)
@@ -188,8 +191,8 @@ def training(run, name, title):
         ax.set_title(lab)
         ax.set_xlabel("Epoch")
     b = h[h.epoch == best].iloc[0]
-    axes[1].annotate(f"best epoch {best}: {100 * b.val_f1_macro:.2f}", (best, 100 * b.val_f1_macro), (-8, -28),
-                     textcoords="offset points", ha="right", fontsize=8)
+    axes[1].text(0.98, 0.05, f"dashed line: best epoch {best}, {100 * b.val_f1_macro:.2f}%",
+                 transform=axes[1].transAxes, ha="right", fontsize=8, bbox=dict(fc="white", ec="none", pad=2))
     fig.suptitle(title + (" (fold 1)" if json.load(open(os.path.join(d, "metrics.json")))["folds"] > 1 else ""),
                  x=0.01, ha="left", fontweight="bold", fontsize=10)
     fig.tight_layout()
