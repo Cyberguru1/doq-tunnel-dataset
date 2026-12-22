@@ -9,7 +9,7 @@ import time
 import numpy as np
 
 
-def run_baselines(Xtr, ytr, Xte, yte, class_names, seed=0, log=print, models=("rf", "xgb", "mlp")):
+def run_baselines(Xtr, ytr, Xte, yte, class_names, seed=0, log=print, models=("rf", "xgb", "mlp"), groups_te=None):
     from sklearn.ensemble import RandomForestClassifier
     from sklearn.neural_network import MLPClassifier
 
@@ -35,7 +35,13 @@ def run_baselines(Xtr, ytr, Xte, yte, class_names, seed=0, log=print, models=("r
         proba = clf.predict_proba(Xte)
         m = metrics_from_preds(yte, proba.argmax(1), class_names, proba)
         m["fit_seconds"] = time.time() - t0
+        if groups_te is not None:  # accuracy per traffic source inside the test set
+            ok = proba.argmax(1) == np.asarray(yte)
+            m["per_source"] = {g: {"windows": int((groups_te == g).sum()), "accuracy": float(ok[groups_te == g].mean())}
+                               for g in sorted(set(groups_te))}
         out[name.upper()] = m
         log(f"[baseline {name.upper()}] acc {m['accuracy']:.4f} f1_macro {m['f1_macro']:.4f} "
-            f"f1_weighted {m['f1_weighted']:.4f} ({m['fit_seconds']:.0f}s)")
+            f"f1_weighted {m['f1_weighted']:.4f} ({m['fit_seconds']:.0f}s)"
+            + ("" if groups_te is None else " | per source: " + ", ".join(
+                f"{g} {v['accuracy']:.4f}" for g, v in m["per_source"].items())))
     return out

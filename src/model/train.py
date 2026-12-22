@@ -222,6 +222,10 @@ def main():
                     help="few-shot: train on only K windows per class drawn from the training partition "
                          "(no extra validation labels: model selection uses the support set itself)")
     ap.add_argument("--shot-repeats", type=int, default=10, help="number of random support sets (episodes) for --shots")
+    ap.add_argument("--test-source", default="",
+                    help="doq only: comma-separated values of the 'source' column that are kept out of training and "
+                         "validation and added to the test set (unseen-source test)")
+    ap.add_argument("--drop-features", default="", help="comma-separated feature columns to leave out")
     ap.add_argument("--variant", choices=["enhanced", "base"], default="enhanced")
     ap.add_argument("--channels", type=int, default=32)
     ap.add_argument("--embed-dim", type=int, default=128)
@@ -269,6 +273,12 @@ def main():
     if caps:
         df = cap_classes(df, caps, args.seed)
     feature_cols, class_names = df.attrs["feature_cols"], df.attrs["class_names"]
+    if args.drop_features:
+        drop = [c.strip() for c in args.drop_features.split(",") if c.strip()]
+        unknown = [c for c in drop if c not in feature_cols]
+        if unknown:
+            raise SystemExit(f"--drop-features: not a feature column: {unknown}")
+        feature_cols = [c for c in feature_cols if c not in drop]
     log(f"loaded {len(df):,} records in {time.time()-t0:.1f}s; classes={dict(df['label_name'].value_counts())}")
     log(f"features ({len(feature_cols)}): {feature_cols}")
     gs = df.groupby("label_name")["group"].agg(["nunique"])
@@ -286,6 +296,21 @@ def main():
         kf = (StratifiedKFold(args.cv, shuffle=True, random_state=args.seed) if args.split == "stratified"
               else GroupKFold(args.cv))
         folds = list(kf.split(X, y, g))
+    elif args.test_source:
+        if "source" not in df.columns or args.shots:
+            raise SystemExit("--test-source needs a 'source' column (doq dataset) and cannot be combined with --shots")
+        held_names = [v.strip() for v in args.test_source.split(",") if v.strip()]
+        src_w = df["source"].astype(str).to_numpy()[idx[:, 0]]      # source of each window (its first record)
+        held = np.isin(src_w, held_names)
+        if not held.any():
+            raise SystemExit(f"--test-source: no window has source in {held_names}; sources: {sorted(set(src_w))}")
+        rest = np.flatnonzero(~held)
+        tr, va, te = split_indices(y[rest], g[rest], args.split, args.test_size, args.val_size, args.seed)
+        tr, va, te = rest[tr], rest[va], np.concatenate([rest[te], np.flatnonzero(held)])
+        folds = [(np.concatenate([tr, va]), te)]
+        log(f"unseen-source test: {int(held.sum()):,} windows of {held_names} are test-only; "
+            f"test windows per source: {dict(zip(*np.unique(src_w[te], return_counts=True)))}; "
+            f"train+val windows per source: {dict(zip(*np.unique(src_w[np.concatenate([tr, va])], return_counts=True)))}")
     else:
         tr, va, te = split_indices(y, g, args.split, args.test_size, args.val_size, args.seed)
         folds = [(np.concatenate([tr, va]), te)]
@@ -314,6 +339,13 @@ def main():
         mw["best_epoch"] = best_epoch
         all_window.append(mw)
         log(f"[fold {k}] window-level: acc {mw['accuracy']:.4f} f1_macro {mw['f1_macro']:.4f} f1_weighted {mw['f1_weighted']:.4f}")
+        if "source" in df.columns:  # doq dataset: accuracy per traffic source inside the test set
+            src_te = df["source"].astype(str).to_numpy()[idx[te][:, 0]]
+            ok = pt.argmax(1) == y[te]
+            mw["per_source"] = {s_: {"windows": int((src_te == s_).sum()), "accuracy": float(ok[src_te == s_].mean())}
+                                for s_ in sorted(set(src_te))}
+            log(f"[fold {k}] accuracy per source: " + ", ".join(
+                f"{s_} {v['accuracy']:.4f} (n={v['windows']})" for s_, v in mw["per_source"].items()))
 
         if args.seq_len > 1:  # per-record (flow) level, directly comparable with per-flow literature
             acc, seen = to_flow_level(pt.argmax(1), pt, idx[te], M[te], len(df))
@@ -328,7 +360,9 @@ def main():
             flat = Xs.reshape(len(Xs), -1)
             fit_idx = np.unique(np.concatenate([tr, va]))
             res = run_baselines(flat[fit_idx], y[fit_idx], flat[te], y[te],
-                                class_names, seed=args.seed, log=log)
+                                class_names, seed=args.seed, log=log,
+                                groups_te=(df["source"].astype(str).to_numpy()[idx[te][:, 0]]
+                                           if "source" in df.columns else None))
             all_base.append(res)
 
         if k == 0:
