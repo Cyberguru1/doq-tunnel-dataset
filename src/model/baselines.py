@@ -35,6 +35,7 @@ def run_baselines(Xtr, ytr, Xte, yte, class_names, seed=0, log=print, models=("r
         proba = clf.predict_proba(Xte)
         m = metrics_from_preds(yte, proba.argmax(1), class_names, proba)
         m["fit_seconds"] = time.time() - t0
+        m["_proba"] = proba.astype(np.float32)  # kept for the ROC / precision-recall figures; not written to metrics.json
         if groups_te is not None:  # accuracy per traffic source inside the test set
             ok = proba.argmax(1) == np.asarray(yte)
             m["per_source"] = {g: {"windows": int((groups_te == g).sum()), "accuracy": float(ok[groups_te == g].mean())}

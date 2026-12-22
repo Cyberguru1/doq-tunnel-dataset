@@ -363,7 +363,14 @@ def main():
                                 class_names, seed=args.seed, log=log,
                                 groups_te=(df["source"].astype(str).to_numpy()[idx[te][:, 0]]
                                            if "source" in df.columns else None))
+            base_proba = {name: m.pop("_proba") for name, m in res.items() if "_proba" in m}
             all_base.append(res)
+        else:
+            base_proba = {}
+        if not args.shots:  # test-set labels and class probabilities of every model, for ROC / precision-recall figures
+            np.savez_compressed(os.path.join(args.out, f"preds_fold{k}.npz"), y_true=y[te].astype(np.int16),
+                                proposed=pt.astype(np.float32), class_names=np.array(class_names),
+                                **{f"baseline_{name}": pr for name, pr in base_proba.items()})
 
         if k == 0:
             torch.save({"state_dict": model.state_dict(), "args": vars(args), "class_names": class_names,
