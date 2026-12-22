@@ -1,26 +1,30 @@
 #!/bin/bash
-# Finish the CIRA runs from a terminal, one at a time, independent of the notebook connection.
+# Finish the CIRA runs one at a time. Safe to restart on a new VM: runs already complete on Drive are skipped.
 # usage: bash src/model/run_cira_rest.sh DATASET_DIR     (e.g. /content/drive/MyDrive/doq-dataset)
-# Waits for any training already running, skips runs finished since the first start, copies each run to Drive.
+# Each finished run (models, probabilities, metrics, report, console output) is copied to Drive and its report printed.
 DS=$1
 TOOL=$DS/cira-dohbrw-2020-bytool
 FIVE=$DS/cira-dohbrw-2020,$TOOL
 RES=$DS/results/cira
-STAMP=results/.rest_started
 mkdir -p results "$RES"
-[ -f $STAMP ] || touch $STAMP
+exec > >(tee -a "$RES/run_cira_rest.log") 2>&1
+echo "=== runner started $(date -u) on $(git log --oneline -1)"
 
-wait_idle() { while pgrep -f "src/model/train.py" > /dev/null; do sleep 20; done; }
+wait_idle() { while pgrep -f "^[^ ]*python[0-9.]* src/model/train.py" > /dev/null; do sleep 20; done; }
 
 run() {  # run NAME train.py-options...
   local name=$1 out=results/$1; shift
-  wait_idle; sleep 45; wait_idle
-  if [ $out/metrics.json -nt $STAMP ]; then echo "SKIP $name (already done)"; return; fi
+  wait_idle
+  # preds_fold0.npz exists only for runs made with the current code, and is copied only when a run completes
+  if [ -f "$RES/$name/preds_fold0.npz" ]; then echo "SKIP $name (already done)"; return; fi
   echo "START $name $(date -u +%H:%M:%S)"
   mkdir -p $out
   if python src/model/train.py --dataset cira "$@" --out $out > $out/console.txt 2>&1
-  then echo "OK $name $(date -u +%H:%M:%S)"; else echo "FAIL $name"; tail -n 5 $out/console.txt; fi
-  cp -r $out "$RES"/
+  then
+    mkdir -p "$RES/$name" && cp $out/[!p]* "$RES/$name"/ && cp $out/preds_fold[!0]*.npz "$RES/$name"/ 2> /dev/null
+    cp $out/preds_fold0.npz "$RES/$name"/ && echo "OK $name $(date -u +%H:%M:%S), saved to Drive"
+    grep -E "fold [0-9]+\]|baseline" $out/console.txt; cat $out/report.md
+  else echo "FAIL $name"; tail -n 15 $out/console.txt; mkdir -p "$RES/failed" && cp $out/console.txt "$RES/failed/$name.txt"; fi
 }
 
 PLE="--feat-embed ple --sched cosine"
@@ -35,12 +39,12 @@ run cira_tool_T16_ts4_ple_base   $T16 --train-stride 4 --variant base $E $PLE
 run cira_tool_T16_ts4_ple_group  $T16 --train-stride 4 --split group $E $PLE --baselines
 run cira_tool_T16_ts4_ple_cv5    $T16 --train-stride 4 --cv 5 $E $PLE --baselines
 run cira_tool_T32_ts8_ple_cv5    --root $TOOL --task tool --seq-len 32 --train-stride 8 --cv 5 $E $PLE --baselines
+run cira_five_T16_ts4_ple_cv5    --root $FIVE --task five --seq-len 16 --train-stride 4 --cv 5 $E $PLE --baselines
 # same command as run 7b, repeated because 7b ran before class probabilities were saved (needed for ROC / PR curves)
 run cira_five_T16_ts4_ple_holdout_probs --root $FIVE --task five --seq-len 16 --train-stride 4 --test-size 0.2 --val-size 0.1 $E $PLE --baselines
 
 wait_idle
-for d in results/cira_*; do cp -r $d "$RES"/; done
-python src/model/compare.py results/cira_* > "$RES"/comparison.md
+python src/model/compare.py "$RES"/cira_* | tee "$RES"/comparison.md
 { git log --oneline -1; date -u; python --version; nvidia-smi -L
   pip list 2>/dev/null | grep -iE "^(torch|numpy|pandas|scikit-learn|xgboost) "; } > "$RES"/MANIFEST.txt
 echo "ALL DONE $(date -u +%H:%M:%S)"
