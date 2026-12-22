@@ -208,7 +208,7 @@ def curves(run, name, title):
     keys = {"Proposed": "proposed", "RF": "baseline_RF", "XGB": "baseline_XGB", "MLP": "baseline_MLP"}
     P = {k: np.concatenate([a[v] for a in z]) for k, v in keys.items() if v in z[0].files}
     for kind in ("roc", "pr"):
-        fig, axes = plt.subplots(1, len(cls), figsize=(2.5 * len(cls) + 0.4, 2.9), sharey=True)
+        fig, axes = plt.subplots(1, len(cls), figsize=(2.5 * len(cls) + 0.4, 3.9), sharey=True)
         for c, ax in enumerate(axes):
             t = (y == c).astype(int)
             for k, p in P.items():
@@ -226,8 +226,8 @@ def curves(run, name, title):
             ax.set_ylim(0, 1.02)
             ax.set_title(cname(cls[c]))
             ax.set_xlabel("False positive rate (log)" if kind == "roc" else "Recall")
-            ax.legend(loc="lower right" if kind == "roc" else "lower left", fontsize=7, handlelength=1.2,
-                      title="AUC" if kind == "roc" else "Average precision", title_fontsize=7)
+            ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.24), fontsize=7.5, handlelength=1.2,
+                      title="AUC" if kind == "roc" else "Average precision", title_fontsize=7.5)
         axes[0].set_ylabel("True positive rate" if kind == "roc" else "Precision")
         fig.suptitle(f"{title}: {'ROC' if kind == 'roc' else 'precision-recall'}, one class vs rest",
                      x=0.01, ha="left", fontweight="bold", fontsize=10)
