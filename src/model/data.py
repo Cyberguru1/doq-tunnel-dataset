@@ -314,7 +314,10 @@ def make_sequences(df: pd.DataFrame, feature_cols, seq_len: int = 8, stride: int
         else:
             w_starts = list(range(s, e - seq_len + 1, stride))
             if w_starts[-1] + seq_len < e:
-                w_starts.append(e - seq_len)
+                # the flows left at the end of the session form one shorter, padded window that
+                # starts one stride further on; with stride == seq_len it shares no flow with
+                # the window before it (it used to be moved back to e - seq_len, which did)
+                w_starts.append(w_starts[-1] + stride)
         for ws in w_starts:
             we = min(ws + seq_len, e)
             x = np.zeros((seq_len, Fd), np.float32)
