@@ -372,9 +372,12 @@ def main():
                                 proposed=pt.astype(np.float32), class_names=np.array(class_names),
                                 **{f"baseline_{name}": pr for name, pr in base_proba.items()})
 
+        ckpt = {"state_dict": model.state_dict(), "args": vars(args), "class_names": class_names,
+                "feature_cols": feature_cols, "scaler": scaler.state()}
+        if args.cv and not args.shots:  # keep every fold's trained model
+            torch.save(ckpt, os.path.join(args.out, f"model_fold{k}.pt"))
         if k == 0:
-            torch.save({"state_dict": model.state_dict(), "args": vars(args), "class_names": class_names,
-                        "feature_cols": feature_cols, "scaler": scaler.state()}, os.path.join(args.out, "model.pt"))
+            torch.save(ckpt, os.path.join(args.out, "model.pt"))
             json.dump(scaler.state(), open(os.path.join(args.out, "scaler.json"), "w"))
             pd.DataFrame(history).to_csv(os.path.join(args.out, "history.csv"), index=False)
             pd.DataFrame(mw["confusion"], index=class_names, columns=class_names).to_csv(
