@@ -5,7 +5,8 @@
 DS=$1
 TOOL=$DS/cira-dohbrw-2020-bytool
 FIVE=$DS/cira-dohbrw-2020,$TOOL
-RES=$DS/results/cira
+OLD=$DS/results/cira        # earlier runs: only read, never written
+RES=$DS/results/cira_v2     # new runs; an existing run folder is never overwritten
 mkdir -p results "$RES"
 exec > >(tee -a "$RES/run_cira_rest.log") 2>&1
 echo "=== runner started $(date -u) on $(git log --oneline -1)"
@@ -21,10 +22,11 @@ run() {  # run NAME train.py-options...
   mkdir -p $out
   if python src/model/train.py --dataset cira "$@" --out $out > $out/console.txt 2>&1
   then
-    mkdir -p "$RES/$name" && cp $out/[!p]* "$RES/$name"/ && cp $out/preds_fold[!0]*.npz "$RES/$name"/ 2> /dev/null
-    cp $out/preds_fold0.npz "$RES/$name"/ && echo "OK $name $(date -u +%H:%M:%S), saved to Drive"
+    [ -e "$RES/$name" ] && mv "$RES/$name" "$RES/$name.incomplete_$(date -u +%m%d_%H%M%S)"  # interrupted copy: keep it aside
+    mkdir -p "$RES/$name" && cp -n $out/[!p]* "$RES/$name"/ && cp -n $out/preds_fold[!0]*.npz "$RES/$name"/ 2> /dev/null
+    cp -n $out/preds_fold0.npz "$RES/$name"/ && echo "OK $name $(date -u +%H:%M:%S), saved to Drive"
     grep -E "fold [0-9]+\]|baseline" $out/console.txt; cat $out/report.md
-  else echo "FAIL $name"; tail -n 15 $out/console.txt; mkdir -p "$RES/failed" && cp $out/console.txt "$RES/failed/$name.txt"; fi
+  else echo "FAIL $name"; tail -n 15 $out/console.txt; mkdir -p "$RES/failed" && cp $out/console.txt "$RES/failed/${name}_$(date -u +%m%d_%H%M%S).txt"; fi
 }
 
 PLE="--feat-embed ple --sched cosine"
@@ -44,7 +46,7 @@ run cira_five_T16_ts4_ple_cv5    --root $FIVE --task five --seq-len 16 --train-s
 run cira_five_T16_ts4_ple_holdout_probs --root $FIVE --task five --seq-len 16 --train-stride 4 --test-size 0.2 --val-size 0.1 $E $PLE --baselines
 
 wait_idle
-python src/model/compare.py "$RES"/cira_* | tee "$RES"/comparison.md
+python src/model/compare.py "$OLD"/cira_five_T1_holdout "$OLD"/cira_five_T16_ts4_ple_holdout "$OLD"/cira_fewshot_* "$RES"/cira_* | tee "$RES"/comparison.md
 { git log --oneline -1; date -u; python --version; nvidia-smi -L
   pip list 2>/dev/null | grep -iE "^(torch|numpy|pandas|scikit-learn|xgboost) "; } > "$RES"/MANIFEST.txt
 echo "ALL DONE $(date -u +%H:%M:%S)"
