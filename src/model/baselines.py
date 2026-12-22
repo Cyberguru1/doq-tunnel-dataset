@@ -26,7 +26,9 @@ def run_baselines(Xtr, ytr, Xte, yte, class_names, seed=0, log=print, models=("r
                                     colsample_bytree=0.9, tree_method="hist", random_state=seed,
                                     n_jobs=-1, eval_metric="mlogloss")
         elif name == "mlp":
-            clf = MLPClassifier(hidden_layer_sizes=(256, 128), max_iter=200, early_stopping=True, random_state=seed)
+            # early stopping holds out 10% of the training data: not possible on few-shot support sets
+            clf = MLPClassifier(hidden_layer_sizes=(256, 128), max_iter=200 if len(Xtr) >= 1000 else 500,
+                                early_stopping=len(Xtr) >= 1000, random_state=seed)
         else:
             raise ValueError(name)
         clf.fit(Xtr, ytr)

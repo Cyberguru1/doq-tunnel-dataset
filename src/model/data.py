@@ -5,7 +5,12 @@ Two datasets share one code path:
 * CIRA-CIC-DoHBrw-2020 (DoHMeter CSVs)  -> load_cira()
     layer-2 task "binary": benign-DoH vs malicious-DoH
     task "tool":           benign / dns2tcp / dnscat2 / iodine (4 classes)
+    task "tools3":         dns2tcp / dnscat2 / iodine only (3 tunnel-tool classes, no benign; the
+                           class set of the few-shot paper MFC-DoH)
     task "l1":             DoH vs non-DoH
+    task "five":           non-DoH / benign-DoH / dns2tcp / dnscat2 / iodine (5 classes, the
+                           class set of MTL-DoHTA task 3 and FF-MR); needs the Total-CSVs AND
+                           the per-tool CSVs -> pass both directories as --root A,B
 * Our DoQ dataset (combined.csv from merge_dataset.py) -> load_doq()
     task "binary":         benign_doq vs malicious_doq
     task "tool":           benign + per-tunnel-config classes (if present)
@@ -43,10 +48,25 @@ TOOL_PATTERNS = {  # file/dir name -> tool class
 # CIRA-CIC-DoHBrw-2020
 # --------------------------------------------------------------------------- #
 def _find_csvs(root: str):
-    files = sorted(glob.glob(os.path.join(root, "**", "*.csv"), recursive=True))
-    if not files:  # parquet mirror (dhoogla/cicdohbrw2020 v3: no IPs, no per-tool files)
-        files = sorted(glob.glob(os.path.join(root, "**", "*.parquet"), recursive=True))
+    """All CSVs under `root`; `root` may be several directories separated by commas."""
+    files = []
+    for r in [x.strip() for x in str(root).split(",") if x.strip()]:
+        found = sorted(glob.glob(os.path.join(r, "**", "*.csv"), recursive=True))
+        if not found:  # parquet mirror (dhoogla/cicdohbrw2020 v3: no IPs, no per-tool files)
+            found = sorted(glob.glob(os.path.join(r, "**", "*.parquet"), recursive=True))
+        files += found
     return files
+
+
+def _first_per_basename(files):
+    """The same official file may sit in several roots (l2-benign.csv is copied next to the
+    per-tool CSVs); keep one copy so its flows are not loaded twice."""
+    seen, out = set(), []
+    for f in files:
+        b = os.path.basename(f).lower()
+        if b not in seen:
+            seen.add(b); out.append(f)
+    return out
 
 
 def _tool_from_path(p: str):
@@ -89,11 +109,17 @@ def load_cira(root: str, task: str = "tool", max_rows_per_class: int | None = No
                 frames.append(_read_cira(f, "benign"))
             elif b.startswith("l2-malicious"):
                 frames.append(_read_cira(f, "malicious"))
-    elif task == "tool":
+    elif task in ("tool", "five", "tools3"):
         tool_files = [f for f in files if _tool_from_path(f) and "total" not in f.lower()]
-        benign = [f for f in files if os.path.basename(f).lower().startswith("l2-benign")]
-        for f in benign:
+        benign = _first_per_basename([f for f in files if os.path.basename(f).lower().startswith("l2-benign")])
+        for f in ([] if task == "tools3" else benign):
             frames.append(_read_cira(f, "benign"))
+        if task == "five":  # + the non-DoH (plain HTTPS) flows of layer 1
+            nondoh = _first_per_basename([f for f in files if os.path.basename(f).lower().startswith("l1-nondoh")])
+            if not nondoh:
+                raise FileNotFoundError("task=five needs l1-nondoh.csv (Total-CSVs): pass --root TOTAL_DIR,PER_TOOL_DIR")
+            for f in nondoh:
+                frames.append(_read_cira(f, "nondoh"))
         if tool_files:
             for f in tool_files:
                 frames.append(_read_cira(f, _tool_from_path(f)))
@@ -121,7 +147,7 @@ def load_cira(root: str, task: str = "tool", max_rows_per_class: int | None = No
 def _read_cira(path: str, label_name):
     df = pd.read_parquet(path) if path.endswith(".parquet") else pd.read_csv(path, low_memory=False)
     df.columns = [c.strip() for c in df.columns]
-    if "DoH" in df.columns:
+    if "DoH" in df.columns and label_name != "nondoh":
         # per-tool / per-browser DoHMeter CSVs carry a boolean 'DoH' column instead of 'Label'.
         # Keep only DoH flows (this is exactly how the official l2-*.csv files were derived) and
         # never let the column reach the feature set.
@@ -156,6 +182,75 @@ def _finalize_cira(df: pd.DataFrame) -> pd.DataFrame:
     df.attrs["feature_cols"] = feat
     df.attrs["class_names"] = names
     return df
+
+
+def cap_classes(df: pd.DataFrame, caps: dict, seed: int = 0) -> pd.DataFrame:
+    """Down-sample classes to at most caps[class_name] flows by dropping WHOLE session groups
+    (randomly chosen), so the flow sequences inside the remaining sessions stay intact.
+    Used to fit the 897k non-DoH flows of the five-class task into memory."""
+    if not caps:
+        return df
+    attrs = dict(df.attrs)
+    rng = np.random.default_rng(seed)
+    keep = np.ones(len(df), bool)
+    names = df["label_name"].to_numpy()
+    groups = df["group"].to_numpy()
+    for cls, cap in caps.items():
+        rows = np.flatnonzero(names == cls)
+        if len(rows) <= cap:
+            continue
+        ug, inv, cnt = np.unique(groups[rows], return_inverse=True, return_counts=True)
+        order = rng.permutation(len(ug))
+        n_keep = max(1, int(np.searchsorted(np.cumsum(cnt[order]), cap, side="right")))
+        chosen = np.zeros(len(ug), bool)
+        chosen[order[:n_keep]] = True
+        keep[rows[~chosen[inv]]] = False
+        print(f"  cap {cls}: kept {int(chosen[inv].sum()):,} of {len(rows):,} flows ({n_keep:,} of {len(ug):,} sessions)")
+    out = df[keep].reset_index(drop=True)
+    out.attrs.update(attrs)
+    return out
+
+
+def sample_shots(y, pool_idx, shots: int, seed: int = 0):
+    """K-shot support set: `shots` samples per class drawn (without replacement) from pool_idx."""
+    rng = np.random.default_rng(seed)
+    pool_idx = np.asarray(pool_idx)
+    out = []
+    for c in np.unique(y[pool_idx]):
+        cand = pool_idx[y[pool_idx] == c]
+        out.append(rng.choice(cand, size=min(shots, len(cand)), replace=False))
+    return np.sort(np.concatenate(out))
+
+
+def derived_task_f1(y_true, y_pred, class_names):
+    """Five-class predictions scored on the three tasks of MTL-DoHTA (Sensors 2025):
+    task 1  DoH vs non-DoH                       (all flows)
+    task 2  benign-DoH vs malicious-DoH          (flows whose true class is DoH; a DoH flow
+                                                  predicted as non-DoH counts as an error)
+    task 3  the five-class problem itself
+    Returns {} unless the class set contains 'nondoh', 'benign' and at least one tool."""
+    from sklearn.metrics import f1_score
+
+    names = list(class_names)
+    if "nondoh" not in names or "benign" not in names or len(names) < 3:
+        return {}
+    y_true = np.asarray(y_true); y_pred = np.asarray(y_pred)
+    nd, bg = names.index("nondoh"), names.index("benign")
+    out = {}
+    t1_true, t1_pred = (y_true != nd).astype(int), (y_pred != nd).astype(int)
+    out["task1_f1_macro"] = float(f1_score(t1_true, t1_pred, average="macro", zero_division=0))
+    out["task1_f1_doh"] = float(f1_score(t1_true, t1_pred, pos_label=1, zero_division=0))
+    doh = y_true != nd
+    t2_true = (y_true[doh] != bg).astype(int)  # 1 = malicious
+    t2_pred = (y_pred[doh] != bg).astype(int)
+    missed = y_pred[doh] == nd                 # DoH flow sent to non-DoH -> always wrong
+    t2_pred[missed] = 1 - t2_true[missed]
+    out["task2_f1_macro"] = float(f1_score(t2_true, t2_pred, average="macro", zero_division=0))
+    out["task2_f1_malicious"] = float(f1_score(t2_true, t2_pred, pos_label=1, zero_division=0))
+    out["task3_f1_macro"] = float(f1_score(y_true, y_pred, average="macro", zero_division=0))
+    out["task3_f1_weighted"] = float(f1_score(y_true, y_pred, average="weighted", zero_division=0))
+    out["tasks_mean_f1_macro"] = float(np.mean([out["task1_f1_macro"], out["task2_f1_macro"], out["task3_f1_macro"]]))
+    return out
 
 
 # --------------------------------------------------------------------------- #

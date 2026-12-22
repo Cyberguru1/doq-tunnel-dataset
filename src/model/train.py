@@ -16,6 +16,15 @@ python src/model/train.py --dataset cira --root $DS/cira --task tool --seq-len 8
 # our DoQ dataset
 python src/model/train.py --dataset doq --csv $DS/combined.csv --task binary --seq-len 4 --out results/doq_T4
 
+# five-class task of the primary base paper MTL-DoHTA (non-DoH / benign / dns2tcp / dnscat2 / iodine);
+# reports its three tasks (DoH vs non-DoH, benign vs malicious, five-class) from one model
+python src/model/train.py --dataset cira --root $TOTAL_CSVS,$PER_TOOL_CSVS --task five --seq-len 16 \
+    --train-stride 4 --feat-embed ple --sched cosine --cv 5 --baselines --out results/cira_five_T16
+
+# few-shot (K training samples per tunnel tool, 50 random support sets), secondary base paper MFC-DoH
+python src/model/train.py --dataset cira --root $PER_TOOL_CSVS --task tools3 --seq-len 16 --shots 20 \
+    --shot-repeats 50 --batch-size 16 --epochs 150 --patience 30 --feat-embed ple --sched cosine --baselines
+
 Outputs in --out: metrics.json, report.md, confusion.csv, model.pt, scaler.json, history.csv
 """
 
@@ -36,8 +45,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.dirname(HERE))
 
-from data import (FeatureScaler, augment, load_cira, load_doq, make_sequences,  # noqa: E402
-                  split_indices, train_val_split)
+from data import (FeatureScaler, augment, cap_classes, derived_task_f1, load_cira, load_doq,  # noqa: E402
+                  make_sequences, sample_shots, split_indices, train_val_split)
 from net import build_model, count_params, quantile_bin_edges  # noqa: E402
 
 
@@ -54,6 +63,7 @@ def metrics_from_preds(y_true, y_pred, class_names, proba=None):
     out["per_class"] = {n: {"precision": float(p[i]), "recall": float(r[i]), "f1": float(f[i]), "support": int(s[i])}
                         for i, n in enumerate(class_names)}
     out["confusion"] = confusion_matrix(y_true, y_pred, labels=range(len(class_names))).tolist()
+    out.update(derived_task_f1(y_true, y_pred, class_names))  # tasks 1-3 of MTL-DoHTA (five-class runs only)
     if proba is not None:
         try:
             if len(class_names) == 2:
@@ -176,17 +186,27 @@ def train_one(X, M, y, idx_tr, idx_va, idx_te, args, class_names, device, log, e
                 log(f"early stop at epoch {ep} (best {best_epoch})")
                 break
     model.load_state_dict(best_state)
+    if use_amp:
+        torch.cuda.synchronize()
+    t_pred = time.time()
     pt = predict(idx_te)
-    return model, scaler, pt, history, best_epoch
+    if use_amp:
+        torch.cuda.synchronize()
+    t_pred = time.time() - t_pred
+    info = {"params": int(count_params(model)), "predict_seconds": float(t_pred), "test_windows": int(len(idx_te)),
+            "test_flows": int(M[idx_te].sum())}
+    log(f"inference: {info['test_flows']:,} flows ({info['test_windows']:,} windows) in {t_pred:.3f}s "
+        f"= {info['test_flows']/max(t_pred, 1e-9):,.0f} flows/s on {device.type}")
+    return model, scaler, pt, history, best_epoch, info
 
 
 # --------------------------------------------------------------------------- #
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dataset", choices=["cira", "doq"], required=True)
-    ap.add_argument("--root", help="CIRA CSV root directory")
+    ap.add_argument("--root", help="CIRA CSV root directory (several directories: comma-separated)")
     ap.add_argument("--csv", help="DoQ combined.csv")
-    ap.add_argument("--task", default="tool", help="cira: l1|binary|tool ; doq: binary|tool")
+    ap.add_argument("--task", default="tool", help="cira: l1|binary|tool|five|tools3 ; doq: binary|tool")
     ap.add_argument("--seq-len", type=int, default=1)
     ap.add_argument("--stride", type=int, default=None, help="default = seq_len (non-overlapping windows)")
     ap.add_argument("--train-stride", type=int, default=0,
@@ -196,6 +216,12 @@ def main():
     ap.add_argument("--val-size", type=float, default=0.1)
     ap.add_argument("--cv", type=int, default=0, help="K-fold CV instead of a single split")
     ap.add_argument("--max-rows-per-class", type=int, default=None)
+    ap.add_argument("--class-cap", action="append", default=[], metavar="CLASS=N",
+                    help="keep at most N flows of CLASS by dropping whole sessions (repeatable), e.g. nondoh=250000")
+    ap.add_argument("--shots", type=int, default=0,
+                    help="few-shot: train on only K windows per class drawn from the training partition "
+                         "(no extra validation labels: model selection uses the support set itself)")
+    ap.add_argument("--shot-repeats", type=int, default=10, help="number of random support sets (episodes) for --shots")
     ap.add_argument("--variant", choices=["enhanced", "base"], default="enhanced")
     ap.add_argument("--channels", type=int, default=32)
     ap.add_argument("--embed-dim", type=int, default=128)
@@ -239,6 +265,9 @@ def main():
         df = load_cira(args.root, args.task, args.max_rows_per_class, args.seed)
     else:
         df = load_doq(args.csv, args.task)
+    caps = {c.split("=")[0]: int(c.split("=")[1]) for c in args.class_cap}
+    if caps:
+        df = cap_classes(df, caps, args.seed)
     feature_cols, class_names = df.attrs["feature_cols"], df.attrs["class_names"]
     log(f"loaded {len(df):,} records in {time.time()-t0:.1f}s; classes={dict(df['label_name'].value_counts())}")
     log(f"features ({len(feature_cols)}): {feature_cols}")
@@ -250,6 +279,8 @@ def main():
     X, M, y, g, idx = make_sequences(df, feature_cols, args.seq_len, stride)
     log(f"windows: {X.shape} (T={args.seq_len}, stride={stride}); per class={np.bincount(y).tolist()}")
 
+    if args.shots and args.cv:
+        raise SystemExit("--shots uses repeated random support sets on one hold-out split; do not combine with --cv")
     if args.cv and args.cv > 1:
         from sklearn.model_selection import GroupKFold, StratifiedKFold
         kf = (StratifiedKFold(args.cv, shuffle=True, random_state=args.seed) if args.split == "stratified"
@@ -258,18 +289,26 @@ def main():
     else:
         tr, va, te = split_indices(y, g, args.split, args.test_size, args.val_size, args.seed)
         folds = [(np.concatenate([tr, va]), te)]
+        if args.shots:  # same hold-out test set, `shot_repeats` different K-shot support sets
+            folds = folds * args.shot_repeats
 
-    all_window, all_flow, all_base = [], [], []
+    all_window, all_flow, all_base, all_info = [], [], [], []
     for k, (trval, te) in enumerate(folds):
         if args.cv and args.cv > 1:
             tr, va = train_val_split(y[trval], g[trval], args.split, args.val_size, args.seed + k)
             tr, va = trval[tr], trval[va]
-        log(f"--- fold {k}: train {len(tr):,} val {len(va):,} test {len(te):,}")
+        if args.shots:
+            tr = sample_shots(y, trval, args.shots, args.seed + k)
+            va = tr  # no additional labelled data: early stopping looks at the support set only
+        log(f"--- fold {k}: train {len(tr):,} val {len(va):,} test {len(te):,}"
+            + (f" [{args.shots}-shot support set #{k}: per class {np.bincount(y[tr], minlength=len(class_names)).tolist()}]"
+               if args.shots else ""))
         extra = None
-        if args.train_stride and args.seq_len > 1 and args.train_stride < args.seq_len:
+        if args.train_stride and args.seq_len > 1 and args.train_stride < args.seq_len and not args.shots:
             train_rows = idx[tr][M[tr]]
             extra = expand_train_windows(df, feature_cols, args.seq_len, args.train_stride, train_rows, None)
-        model, scaler, pt, history, best_epoch = train_one(X, M, y, tr, va, te, args, class_names, device, log, extra)
+        model, scaler, pt, history, best_epoch, info = train_one(X, M, y, tr, va, te, args, class_names, device, log, extra)
+        all_info.append(info)
 
         mw = metrics_from_preds(y[te], pt.argmax(1), class_names, pt)
         mw["best_epoch"] = best_epoch
@@ -287,7 +326,8 @@ def main():
             from baselines import run_baselines
             Xs = scaler.transform(X, M)
             flat = Xs.reshape(len(Xs), -1)
-            res = run_baselines(flat[np.concatenate([tr, va])], y[np.concatenate([tr, va])], flat[te], y[te],
+            fit_idx = np.unique(np.concatenate([tr, va]))
+            res = run_baselines(flat[fit_idx], y[fit_idx], flat[te], y[te],
                                 class_names, seed=args.seed, log=log)
             all_base.append(res)
 
@@ -299,13 +339,18 @@ def main():
             pd.DataFrame(mw["confusion"], index=class_names, columns=class_names).to_csv(
                 os.path.join(args.out, "confusion.csv"))
 
-    def agg(ms, keys=("accuracy", "precision_macro", "recall_macro", "f1_macro", "f1_weighted")):
+    TASK_KEYS = ("task1_f1_macro", "task2_f1_macro", "task3_f1_macro", "task3_f1_weighted", "tasks_mean_f1_macro")
+
+    def agg(ms, keys=("accuracy", "precision_macro", "recall_macro", "f1_macro", "f1_weighted") + TASK_KEYS):
         return {k: {"mean": float(np.mean([m[k] for m in ms])), "std": float(np.std([m[k] for m in ms]))}
                 for k in keys if all(k in m for m in ms)}
 
     summary = {
         "args": vars(args), "class_names": class_names, "n_records": int(len(df)), "n_windows": int(len(X)),
-        "feature_cols": feature_cols, "folds": len(folds),
+        "feature_cols": feature_cols, "folds": len(folds), "shots": int(args.shots),
+        "params": all_info[0]["params"],
+        "inference": {"test_flows": all_info[0]["test_flows"], "test_windows": all_info[0]["test_windows"],
+                      "seconds_mean": float(np.mean([i["predict_seconds"] for i in all_info])), "device": device.type},
         "window_level": {"per_fold": all_window, "aggregate": agg(all_window)},
     }
     if all_flow:
@@ -316,8 +361,11 @@ def main():
 
     # Markdown report
     lines = [f"# Results: {args.dataset} / task={args.task} / T={args.seq_len} / variant={args.variant} / split={args.split}"
-             + (f" / {args.cv}-fold CV" if args.cv else f" / test={args.test_size}"), "",
+             + (f" / {args.cv}-fold CV" if args.cv else f" / test={args.test_size}")
+             + (f" / {args.shots}-shot x {args.shot_repeats} support sets" if args.shots else ""), "",
              f"records={len(df):,} windows={len(X):,} classes={class_names}", "",
+             f"parameters={summary['params']:,}; inference {summary['inference']['test_flows']:,} flows in "
+             f"{summary['inference']['seconds_mean']:.3f}s ({device.type})", "",
              "| Model | Level | Accuracy | Precision (macro) | Recall (macro) | F1 (macro) | F1 (weighted) |",
              "|---|---|---|---|---|---|---|"]
 
@@ -330,6 +378,22 @@ def main():
         lines.append(row(f"Proposed ({args.variant})", "flow", summary["flow_level"]["aggregate"]))
     for name, a in summary.get("baselines", {}).items():
         lines.append(row(name, "window", a))
+    # the three tasks of MTL-DoHTA, derived from the five-class predictions
+    if "task3_f1_macro" in summary["window_level"]["aggregate"]:
+        def trow(name, level, a):
+            f = lambda k: f"{a[k]['mean']*100:.3f} ± {a[k]['std']*100:.3f}" if k in a else "-"
+            return (f"| {name} | {level} | {f('task1_f1_macro')} | {f('task2_f1_macro')} | {f('task3_f1_macro')} | "
+                    f"{f('task3_f1_weighted')} | {f('tasks_mean_f1_macro')} |")
+        lines += ["", "## MTL-DoHTA tasks (F1, %): task 1 = DoH vs non-DoH, task 2 = benign vs malicious DoH, task 3 = five classes", "",
+                  "| Model | Level | Task 1 (macro) | Task 2 (macro) | Task 3 (macro) | Task 3 (weighted) | Mean of tasks |",
+                  "|---|---|---|---|---|---|---|",
+                  trow(f"Proposed ({args.variant})", "window", summary["window_level"]["aggregate"])]
+        if all_flow:
+            lines.append(trow(f"Proposed ({args.variant})", "flow", summary["flow_level"]["aggregate"]))
+        for name, a in summary.get("baselines", {}).items():
+            lines.append(trow(name, "window", a))
+        lines += ["", "MTL-DoHTA (Jung & Kwak, Sensors 2025, single 8:2 split, per flow): task 1 98.91 / task 2 99.88 / "
+                      "task 3 98.37 / mean 99.05."]
     lines += ["", "## Per-class (fold 0, window level)", "", "| class | precision | recall | f1 | support |", "|---|---|---|---|---|"]
     for n, v in all_window[0]["per_class"].items():
         lines.append(f"| {n} | {v['precision']:.4f} | {v['recall']:.4f} | {v['f1']:.4f} | {v['support']} |")
