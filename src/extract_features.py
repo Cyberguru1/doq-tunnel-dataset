@@ -130,15 +130,22 @@ def _pcap_to_events_scapy(path):
 
 
 def ieee_to_events(path, doq_only=True):
-    """Read an IEEE DoQ+QUIC packet-level CSV into packet events.
+    """Read one IEEE DoQ+QUIC packet-level CSV (one page visit) into packet events.
 
-    Keeps only protocol == 1 (DoQ DNS packets) when doq_only is True; the
-    protocol == 0 rows are HTTP/3 content, not DNS, and must not be used for
-    the benign-DoQ class.
+    Facts checked on the real archive (2026-12-22, mass4.zip, 300 visits):
+      * the separator is ';'
+      * protocol == 1 marks every QUIC packet (DoQ and HTTP/3), so it cannot select DoQ;
+        DoQ packets are the ones with UDP port 853 on either side
+      * relative_time is the gap to the previous packet, so it is summed to get a timeline
+    For the whole archive use ingest_ieee_doq.py, which keeps visits apart.
     """
-    df = pd.read_csv(path)
-    if doq_only and "protocol" in df.columns:
-        df = df[df["protocol"] == 1]
+    df = pd.read_csv(path, sep=None, engine="python")
+    df.columns = [c.strip() for c in df.columns]
+    t = df["relative_time"].astype(float).to_numpy()
+    if len(t) > 2 and np.any(np.diff(t) < 0):
+        df["relative_time"] = np.cumsum(t)
+    if doq_only:
+        df = df[(df["src_port"] == 853) | (df["dst_port"] == 853)]
     events = []
     for row in df.to_dict("records"):
         events.append({
