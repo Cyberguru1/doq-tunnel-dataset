@@ -36,6 +36,32 @@ def main():
         print(tab.to_string())
         print("flows in mixed pairs, per class:", df[in_mixed]["label_name"].value_counts().to_dict())
 
+    # label-free sessions: the same windows built from the IP pair alone (what a deployed detector can do)
+    T = a.seq_len
+    o = df.assign(pair=pair.to_numpy()).sort_values(["pair", "ts"], kind="mergesort")
+    lab = o["label"].to_numpy()
+    pid = o["pair"].to_numpy()
+    start = np.r_[True, pid[1:] != pid[:-1]]
+    pos = np.arange(len(o)) - np.maximum.accumulate(np.where(start, np.arange(len(o)), 0))
+    win = np.cumsum(start | (pos % T == 0)) - 1
+    n_win = int(win.max()) + 1
+    lo = np.full(n_win, 10**9); hi = np.full(n_win, -1)
+    np.minimum.at(lo, win, lab); np.maximum.at(hi, win, lab)
+    mixed_win = lo != hi
+    print(f"label-free windows T={T} (IP pair + time order): {n_win:,}; windows holding more than one class: "
+          f"{int(mixed_win.sum()):,} ({100 * mixed_win.mean():.3f}%); flows in them: {int(mixed_win[win].sum()):,} "
+          f"({100 * mixed_win[win].mean():.3f}%)")
+    changes = int(((lab[1:] != lab[:-1]) & ~start[1:]).sum())
+    print(f"class changes between consecutive flows of one IP pair: {changes:,} of {len(o) - int(start.sum()):,} transitions")
+    ts = o["ts"].to_numpy()
+    if np.isfinite(ts).all() and len(mixed):
+        spans = o[o["pair"].isin(mixed)].groupby(["pair", "label_name"])["ts"].agg(["min", "max"])
+        ov = 0
+        for _, grp in spans.groupby(level=0):
+            v = grp.sort_values("min").to_numpy()
+            ov += int((v[1:, 0] < np.maximum.accumulate(v[:, 1])[:-1]).sum())
+        print(f"mixed IP pairs: class time ranges that overlap another class of the same pair: {ov} of {len(spans)}")
+
     X, M, y, g, idx = make_sequences(df, df.attrs["feature_cols"], a.seq_len, a.seq_len)
     valid = idx[idx >= 0]
     full = M.all(1)
